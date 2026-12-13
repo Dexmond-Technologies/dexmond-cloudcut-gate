@@ -1,0 +1,57 @@
+name: 'Dexmond CloudCut IaC Gate'
+description: 'Deterministic Terraform HCL & Kubernetes YAML attack-path minimum-cut remediation gate with independent BFS proof and SARIF 2.1.0 output.'
+author: 'Dexmond Technologies Ltd'
+branding:
+  icon: 'shield'
+  color: 'purple'
+inputs:
+  scan_dir:
+    description: 'Workspace-relative directory to scan recursively for .tf and Kubernetes .yaml/.yml files (refuses symlinks)'
+    required: false
+    default: '.'
+  api_key:
+    description: 'Optional Dexmond Shield Org API key (dx_live_...) to invoke hosted E-04 atlas-remediate with FIPS-204 ML-DSA-65 receipts. Leave blank for offline local Branch-and-Bound solver.'
+    required: false
+    default: ''
+  api_url:
+    description: 'Dexmond Unified API base URL (default: https://api.dexmond.com)'
+    required: false
+    default: 'https://api.dexmond.com'
+  fail_on_paths:
+    description: 'Fail workflow when active attack paths to crown jewels > 0 (true|false, default: true)'
+    required: false
+    default: 'true'
+  sarif_output:
+    description: 'Workspace-relative output path for SARIF 2.1.0 report (upload with github/codeql-action/upload-sarif@v3)'
+    required: false
+    default: 'dexmond-cloudcut.sarif'
+  sign_receipt:
+    description: 'Request FIPS-204 ML-DSA-65 + Ed25519 pre-flight receipt when calling hosted E-04 API (true|false)'
+    required: false
+    default: 'true'
+outputs:
+  attack_paths_count:
+    description: 'Number of active attack paths reaching crown jewels'
+    value: ${{ steps.cloudcut.outputs.attack_paths_count }}
+  min_cut_fixes:
+    description: 'Minimum number of remediations required to sever 100% of remediable paths'
+    value: ${{ steps.cloudcut.outputs.min_cut_fixes }}
+  zero_paths_proven:
+    description: 'true when independent BFS proves 0 crown jewels remain reachable after applying the min-cut fixes'
+    value: ${{ steps.cloudcut.outputs.zero_paths_proven }}
+  sarif_file:
+    description: 'Workspace path to generated SARIF 2.1.0 report'
+    value: ${{ steps.cloudcut.outputs.sarif_file }}
+runs:
+  using: 'composite'
+  steps:
+    - id: cloudcut
+      shell: bash
+      env:
+        CLOUDCUT_SCAN_DIR: ${{ inputs.scan_dir }}
+        CLOUDCUT_API_KEY: ${{ inputs.api_key }}
+        CLOUDCUT_API_URL: ${{ inputs.api_url }}
+        CLOUDCUT_FAIL_ON_PATHS: ${{ inputs.fail_on_paths }}
+        CLOUDCUT_SARIF_OUTPUT: ${{ inputs.sarif_output }}
+        CLOUDCUT_SIGN_RECEIPT: ${{ inputs.sign_receipt }}
+      run: node "${{ github.action_path }}/run.mjs"
