@@ -17,6 +17,7 @@ import {
   evaluateGate,
   runHosted,
   buildStepSummaryMarkdown,
+  scrubSecrets,
   COMPLIANCE_DISCLAIMER,
 } from './run.mjs';
 
@@ -695,4 +696,88 @@ test('cloudcut-gate CLI end-to-end writes all v2 outputs, SARIF, JSON report, St
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
   }
+});
+
+/* ============================================================================
+ * B-7108 Red-Team Security Regression Tests
+ * ============================================================================ */
+
+test('B-7108: runHosted enforces redirect=error, rejects CR/LF in apiKey, and avoids duplicate terraform_files+terraform_hcl', async () => {
+  const seenCalls = [];
+  const mockFetch = async (url, opts) => {
+    seenCalls.push({ url, opts, body: JSON.parse(opts.body) });
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        result: { findings: [], attack_paths: { total_found: 0 }, remediation_plan: { fix_count: 0, fixes: [] } },
+      }),
+    };
+  };
+
+  await assert.rejects(
+    () => runHosted({ terraform_hcl: 'resource "aws_s3_bucket" "b" {}' }, 'https://api.dexmond.com', 'dx_live_bad\r\nX-Evil: 1', false, 'high', mockFetch),
+    /Control characters rejected/
+  );
+
+  await runHosted(
+    {
+      terraform_files: [{ path: 'main.tf', content: 'resource "aws_s3_bucket" "b" {}' }],
+      terraform_hcl: 'resource "aws_s3_bucket" "b" {}',
+    },
+    'https://api.dexmond.com',
+    'dx_live_valid_token_12345',
+    false,
+    'high',
+    mockFetch
+  );
+  assert.equal(seenCalls.length, 1);
+  assert.equal(seenCalls[0].opts.redirect, 'error');
+  assert.ok(Array.isArray(seenCalls[0].body.terraform_files));
+  assert.equal(seenCalls[0].body.terraform_hcl, undefined, 'must not duplicate terraform_hcl when terraform_files is present');
+});
+
+test('B-7108: safeWriteFileSync blocks dangling-symlink parent directory escape and scrubSecrets redacts dxk_live_', () => {
+  assert.equal(scrubSecrets('leaked dxk_live_abc123456789 token', []), 'leaked [REDACTED_SECRET] token');
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'dx-cc-b7108-'));
+  try {
+    const danglingDir = path.join(ws, 'dangling_out');
+    fs.symlinkSync('/tmp/nonexistent-escape-target-99999', danglingDir);
+    assert.throws(
+      () => safeWriteFileSync(path.join(danglingDir, 'report.sarif'), '{}', ws),
+      /symlink/i
+    );
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('B-7108: __proto__ injection cannot bypass rules and deeply nested lists do not stack-overflow', () => {
+  const tfJson = JSON.stringify({
+    resource: {
+      aws_db_instance: {
+        evil: {
+          __proto__: { storage_encrypted: true },
+          engine: 'postgres',
+        },
+      },
+    },
+  });
+  const res = scanTerraformFindings({ terraform_files: [{ path: 'evil.tf.json', content: tfJson }] });
+  assert.ok(res.findings.some((f) => f.rule_id === 'CC-AWS-DB-002'), 'must still flag unencrypted RDS despite __proto__');
+
+  const nestedLists = 'resource "aws_s3_bucket" "n" { x = ' + '['.repeat(200) + '1' + ']'.repeat(200) + ' }';
+  assert.doesNotThrow(() => scanTerraformFindings({ terraform_hcl: nestedLists }));
+
+  const md = buildStepSummaryMarkdown(
+    {
+      mode: 'local',
+      findings: [{ rule_id: 'CC-TEST', severity: 'high', resource: '<img src=x onerror=alert(1)>', file: 'a.tf', line: 1, remediation: '[evil](https://evil.example)' }],
+      remediation_plan: { fixes: [] },
+      attack_paths: { total_found: 0 },
+    },
+    ['a.tf']
+  );
+  assert.ok(!md.includes('<img '), 'HTML tags must be escaped in Step Summary');
+  assert.ok(!md.includes('[evil]('), 'Markdown link syntax must be escaped in Step Summary');
 });

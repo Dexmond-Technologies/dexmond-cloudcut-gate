@@ -22,7 +22,10 @@ const USER_AGENT = `dexmond-cloudcut-gate/${ACTION_VERSION}`;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const MAX_FILE_BYTES = 256 * 1024; // 256 KiB per-file cap
 const MAX_PROJECT_BYTES = 1024 * 1024; // 1 MiB total project cap
-const MAX_FILES = 100;
+const MAX_FILES = 60;
+const MAX_WALK_DEPTH = 16;
+const MAX_WALK_DIRS = 500;
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.terraform', 'vendor', 'dist', 'build', '.venv', 'venv']);
 
 export const COMPLIANCE_DISCLAIMER =
@@ -46,7 +49,7 @@ const SENSITIVE_ATTR_RE = /(?:^|_)(?:password|passwd|master_password|admin_passw
 const SECRET_VALUE_PATTERNS = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,4096}?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
-  /\b(?:sk_live_|rk_live_|whsec_|sk-proj-|sk-ant-api|ghp_|gho_|github_pat_|xai-|dx_live_|dx_test_)[A-Za-z0-9_-]{12,}\b/g,
+  /\b(?:sk_live_|sk_test_|rk_live_|rk_test_|whsec_|sk-proj-|sk-ant-api|ghp_|gho_|ghs_|github_pat_|xai-|dxk?_live_|dxk?_test_)[A-Za-z0-9_-]{8,}\b/g,
   /\bAIza[0-9A-Za-z_-]{30,}\b/g,
   /\bAQ\.[0-9A-Za-z_-]{35,}\b/g,
   /\bDefaultEndpointsProtocol=https;AccountName=[^;\s]+;AccountKey=[^;\s]+/gi,
@@ -115,6 +118,22 @@ export function redactObject(value, sensitiveLiterals = null, depth = 0, seen = 
   return out;
 }
 
+export function scrubSecrets(text, secrets = []) {
+  const secretSet = new Set(Array.isArray(secrets) ? secrets.filter((s) => typeof s === 'string' && s.length >= 6) : []);
+  return redactText(String(text == null ? '' : text), secretSet);
+}
+
+function sanitizeConsoleText(text) {
+  return String(text == null ? '' : text).replace(/[\x00-\x1f\x7f]+/g, ' ');
+}
+
+function sanitizeArtifactUri(rawUri, fallback = '.') {
+  const s = String(rawUri || '').replace(/\\/g, '/').replace(/[\x00-\x1f\x7f]/g, '').trim();
+  if (!s) return fallback;
+  const parts = s.split('/').filter((p) => p && p !== '.' && p !== '..');
+  return parts.length > 0 ? parts.join('/') : fallback;
+}
+
 export function validateApiUrl(rawUrl) {
   const cleaned = String(rawUrl || 'https://api.dexmond.com').trim().replace(/\/+$/, '');
   let parsed;
@@ -145,8 +164,8 @@ export function validateSeverityThreshold(raw) {
 }
 
 function resolveWorkspacePath(relPath, workspaceRoot) {
-  if (String(relPath || '').includes('\0')) {
-    throw new Error('Refusing path containing null byte.');
+  if (/[\0\r\n]/.test(String(relPath || ''))) {
+    throw new Error('Control characters rejected in path.');
   }
   const abs = path.resolve(workspaceRoot, relPath || '.');
   const rel = path.relative(workspaceRoot, abs);
@@ -158,24 +177,30 @@ function resolveWorkspacePath(relPath, workspaceRoot) {
 
 export function safeWriteFileSync(absPath, content, workspaceRoot) {
   const realRoot = fs.realpathSync(workspaceRoot);
-  const parentDir = path.dirname(absPath);
-
-  // Verify existing ancestor chain does not escape workspaceRoot via symlink before creating missing dirs
-  let probe = parentDir;
-  while (!fs.existsSync(probe)) {
-    const next = path.dirname(probe);
-    if (next === probe) break;
-    probe = next;
+  const resolvedAbs = path.resolve(absPath);
+  const relFromRoot = path.relative(realRoot, resolvedAbs);
+  if (relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) {
+    throw new Error(`Output path escapes workspace root: ${absPath}`);
   }
-  const realProbe = fs.realpathSync(probe);
-  const relProbe = path.relative(realRoot, realProbe);
-  if (relProbe.startsWith('..') || path.isAbsolute(relProbe)) {
-    throw new Error(`Output directory escapes workspace root via symlink: ${absPath}`);
+  const parentDir = path.dirname(resolvedAbs);
+  const relParentParts = path.relative(realRoot, parentDir).split(path.sep).filter(Boolean);
+  let cursor = realRoot;
+  for (const seg of relParentParts) {
+    cursor = path.join(cursor, seg);
+    let segStat = null;
+    try {
+      segStat = fs.lstatSync(cursor);
+    } catch {
+      segStat = null;
+    }
+    if (segStat) {
+      if (segStat.isSymbolicLink() || !segStat.isDirectory()) {
+        throw new Error(`Output directory escapes workspace root via symlink: ${absPath}`);
+      }
+    } else {
+      fs.mkdirSync(cursor);
+    }
   }
-  if (!fs.existsSync(parentDir)) {
-    fs.mkdirSync(parentDir, { recursive: true });
-  }
-
   const realParent = fs.realpathSync(parentDir);
   const relParent = path.relative(realRoot, realParent);
   if (relParent.startsWith('..') || path.isAbsolute(relParent)) {
@@ -183,14 +208,14 @@ export function safeWriteFileSync(absPath, content, workspaceRoot) {
   }
   let st = null;
   try {
-    st = fs.lstatSync(absPath);
+    st = fs.lstatSync(resolvedAbs);
   } catch {
     st = null;
   }
   if (st && st.isSymbolicLink()) {
     throw new Error(`Refusing to overwrite symlink output path: ${absPath}`);
   }
-  fs.writeFileSync(absPath, content, 'utf8');
+  fs.writeFileSync(resolvedAbs, content, 'utf8');
 }
 
 function safeReadWorkspaceFile(relPath, workspaceRoot, maxBytes = MAX_PROJECT_BYTES) {
@@ -235,8 +260,11 @@ export function collectIacFiles(dir, workspaceRoot) {
   const skippedFiles = [];
   let totalBytes = 0;
 
-  function walk(cur) {
-    if (scannedFiles.length >= MAX_FILES) return;
+  let dirsVisited = 0;
+
+  function walk(cur, depth = 0) {
+    if (scannedFiles.length >= MAX_FILES || depth > MAX_WALK_DEPTH || dirsVisited >= MAX_WALK_DIRS) return;
+    dirsVisited += 1;
     let entries;
     try {
       entries = fs.readdirSync(cur, { withFileTypes: true });
@@ -267,7 +295,7 @@ export function collectIacFiles(dir, workspaceRoot) {
             skippedFiles.push({ path: rel, reason: 'workspace_escape_refused' });
             continue;
           }
-          walk(realSub);
+          walk(realSub, depth + 1);
         }
         continue;
       }
@@ -358,13 +386,32 @@ export function collectIacFiles(dir, workspaceRoot) {
  * Pure-JS HCL2 (.tf) & Terraform JSON (.tf.json) Resource Parser
  * ============================================================================ */
 
-function lineOfOffset(text, offset) {
-  let line = 1;
-  const limit = Math.min(offset, text.length);
-  for (let i = 0; i < limit; i += 1) {
-    if (text.charCodeAt(i) === 10) line += 1;
+let _lineIdxText = null;
+let _lineIdxOffsets = null;
+
+function buildLineOffsets(text) {
+  const offsets = [];
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) offsets.push(i);
   }
-  return line;
+  return offsets;
+}
+
+function lineOfOffset(text, offset) {
+  if (text !== _lineIdxText) {
+    _lineIdxText = text;
+    _lineIdxOffsets = buildLineOffsets(text);
+  }
+  const offsets = _lineIdxOffsets;
+  const limit = Math.min(offset, text.length);
+  let lo = 0;
+  let hi = offsets.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid] < limit) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo + 1;
 }
 
 function providerFromType(type) {
@@ -445,9 +492,9 @@ function readHclQuotedString(src, startIdx) {
 }
 
 function readHclHeredoc(src, startIdx) {
-  // Matches <<EOF or <<-EOF
-  const rest = src.slice(startIdx);
-  const m = rest.match(/^<<(-?)([A-Za-z_][A-Za-z0-9_-]*)[ \t]*\r?\n/);
+  // Matches <<EOF or <<-EOF using bounded prefix slice to avoid O(N^2) allocations
+  const head = src.slice(startIdx, startIdx + 96);
+  const m = head.match(/^<<(-?)([A-Za-z_][A-Za-z0-9_-]{0,63})[ \t]*\r?\n/);
   if (!m) return null;
   const stripIndent = m[1] === '-';
   const marker = m[2];
@@ -508,8 +555,9 @@ function readBalancedRegion(src, openIdx, openCh, closeCh) {
   };
 }
 
-function parseHclListItems(inner) {
+function parseHclListItems(inner, depth = 0) {
   const items = [];
+  if (depth > 6) return items;
   let i = 0;
   const n = inner.length;
   while (i < n) {
@@ -524,13 +572,13 @@ function parseHclListItems(inner) {
     }
     if (inner[i] === '{') {
       const b = readBalancedRegion(inner, i, '{', '}');
-      items.push(parseHclBody(b.inner, 1, 0).attrs);
+      items.push(parseHclBody(b.inner, 1, depth + 1).attrs);
       i = b.end;
       continue;
     }
     if (inner[i] === '[') {
       const b = readBalancedRegion(inner, i, '[', ']');
-      items.push(parseHclListItems(b.inner));
+      items.push(parseHclListItems(b.inner, depth + 1));
       i = b.end;
       continue;
     }
@@ -552,8 +600,8 @@ function parseHclScalar(raw) {
 }
 
 function parseHclBody(body, baseLine = 1, depth = 0) {
-  const attrs = {};
-  const attrLines = {};
+  const attrs = Object.create(null);
+  const attrLines = Object.create(null);
   const blocks = [];
   if (depth > 6) return { attrs, attrLines, blocks };
 
@@ -602,7 +650,7 @@ function parseHclBody(body, baseLine = 1, depth = 0) {
         }
       } else if (body[i] === '[') {
         const b = readBalancedRegion(body, i, '[', ']');
-        val = parseHclListItems(b.inner);
+        val = parseHclListItems(b.inner, depth + 1);
         i = b.end;
       } else if (body[i] === '{') {
         const b = readBalancedRegion(body, i, '{', '}');
@@ -636,8 +684,10 @@ function parseHclBody(body, baseLine = 1, depth = 0) {
         }
         val = parseHclScalar(body.slice(exprStart, i));
       }
-      attrs[key] = val;
-      attrLines[key] = identLine;
+      if (!UNSAFE_KEYS.has(key)) {
+        attrs[key] = val;
+        attrLines[key] = identLine;
+      }
       continue;
     }
 
@@ -760,13 +810,14 @@ function findJsonKeyLine(rawText, key, startOffset = 0) {
 }
 
 function convertJsonObjectToResourceNode(obj, rawText, baseLine = 1, depth = 0) {
-  const attrs = {};
-  const attrLines = {};
+  const attrs = Object.create(null);
+  const attrLines = Object.create(null);
   const blocks = [];
   if (!obj || typeof obj !== 'object' || Array.isArray(obj) || depth > 6) {
     return { attrs, attrLines, blocks };
   }
   for (const [k, v] of Object.entries(obj)) {
+    if (UNSAFE_KEYS.has(k)) continue;
     const kLine = findJsonKeyLine(rawText, k) || baseLine;
     if (Array.isArray(v) && v.length > 0 && v.every((item) => item && typeof item === 'object' && !Array.isArray(item))) {
       for (const item of v) {
@@ -2643,7 +2694,7 @@ export function buildSarif(report, scanDir, sensitiveLiterals = null) {
       message: { text: redactText(msgParts.join(' | '), sensitiveLiterals) },
       locations: [{
         physicalLocation: {
-          artifactLocation: { uri: f.file || scanDir || '.' },
+          artifactLocation: { uri: sanitizeArtifactUri(f.file, sanitizeArtifactUri(scanDir, '.')) },
           region: endLine > startLine ? { startLine, endLine } : { startLine },
         },
       }],
@@ -2709,9 +2760,13 @@ function normalizeHostedTerraformScan(data, collected) {
 }
 
 export async function runHosted(collected, apiUrl, apiKey, signReceipt, severityThreshold = 'high', fetchImpl = fetch) {
+  if (/[\r\n\0]/.test(String(apiKey || ''))) {
+    throw new Error('Control characters rejected in CLOUDCUT_API_KEY.');
+  }
   const safeBase = validateApiUrl(apiUrl);
   const secrets = new Set(apiKey ? [apiKey] : []);
-  const hasTerraform = (collected.terraform_files && collected.terraform_files.length > 0)
+  const hasTerraformFiles = Array.isArray(collected.terraform_files) && collected.terraform_files.length > 0;
+  const hasTerraform = hasTerraformFiles
     || Boolean(collected.terraform_hcl && collected.terraform_hcl.trim())
     || Boolean(collected.terraform_json);
 
@@ -2723,15 +2778,16 @@ export async function runHosted(collected, apiUrl, apiKey, signReceipt, severity
       sign_receipt: Boolean(signReceipt),
       severity_threshold: severityThreshold,
       include_remediation_diffs: true,
-      ...(collected.terraform_files && collected.terraform_files.length > 0
+      ...(hasTerraformFiles
         ? { terraform_files: collected.terraform_files.map(({ path: p, content }) => ({ path: p, content })) }
-        : {}),
-      ...(collected.terraform_hcl ? { terraform_hcl: collected.terraform_hcl } : {}),
+        : (collected.terraform_hcl ? { terraform_hcl: collected.terraform_hcl } : {})),
+      ...(collected.terraform_json && !hasTerraformFiles ? { terraform_json: collected.terraform_json } : {}),
       ...(collected.kubernetes_yaml ? { kubernetes_yaml: collected.kubernetes_yaml } : {}),
     };
 
     const res = await fetchImpl(scanUrl, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         'Content-Type': 'application/json',
         'X-API-Key': apiKey,
@@ -2758,8 +2814,11 @@ export async function runHosted(collected, apiUrl, apiKey, signReceipt, severity
 
   // Fallback / K8s-only path: POST /v1/execute with service: 'E-04'
   const execUrl = `${safeBase}/v1/execute`;
+  const fallbackHcl = collected.terraform_hcl
+    || (hasTerraformFiles ? collected.terraform_files.map((f) => f.content).join('\n') : '');
   const res = await fetchImpl(execUrl, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       'Content-Type': 'application/json',
       'X-API-Key': apiKey,
@@ -2769,7 +2828,7 @@ export async function runHosted(collected, apiUrl, apiKey, signReceipt, severity
       service: 'E-04',
       sign_receipt: Boolean(signReceipt),
       params: {
-        ...(collected.terraform_hcl ? { terraform_hcl: collected.terraform_hcl } : {}),
+        ...(fallbackHcl ? { terraform_hcl: fallbackHcl } : {}),
         ...(collected.kubernetes_yaml ? { kubernetes_yaml: collected.kubernetes_yaml } : {}),
       },
     }),
@@ -2803,7 +2862,15 @@ export async function runHosted(collected, apiUrl, apiKey, signReceipt, severity
  * ============================================================================ */
 
 function escMdCell(val) {
-  return String(val || '').replace(/[\r\n]+/g, ' ').replace(/\|/g, '\\|').replace(/`/g, '\'');
+  return String(val || '')
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]')
+    .replace(/\|/g, '\\|')
+    .replace(/`/g, '\'');
 }
 
 function writeGhOutput(pairs) {
@@ -3012,10 +3079,10 @@ async function main() {
     `new_findings=${baselineInfo.new_findings_count}`
   );
   for (const f of fullReport.remediation_plan?.fixes || []) {
-    console.log(`  [CUT cost=${f.remediation_cost} breaks=${f.attack_paths_broken}] ${f.control}`);
+    console.log(sanitizeConsoleText(`  [CUT cost=${f.remediation_cost} breaks=${f.attack_paths_broken}] ${f.control}`));
   }
   for (const f of fullReport.findings.slice(0, 20)) {
-    console.log(`  [${f.rule_id} ${String(f.severity).toUpperCase()}${baselineInfo.enabled ? ` ${f.regression_status}` : ''}] ${f.resource} (${f.file}:${f.line}) — ${f.title}`);
+    console.log(sanitizeConsoleText(`  [${f.rule_id} ${String(f.severity).toUpperCase()}${baselineInfo.enabled ? ` ${f.regression_status}` : ''}] ${f.resource} (${f.file}:${f.line}) — ${f.title}`));
   }
 
   const gate = evaluateGate({
@@ -3029,7 +3096,7 @@ async function main() {
 
   if (!gate.passed) {
     for (const reason of gate.reasons) {
-      console.error(`[dexmond-cloudcut-gate] FAILED: ${reason}`);
+      console.error(sanitizeConsoleText(`[dexmond-cloudcut-gate] FAILED: ${reason}`));
     }
     process.exit(1);
   }
@@ -3040,7 +3107,7 @@ if (isEntrypoint) {
   main().catch((err) => {
     const apiKey = (process.env.CLOUDCUT_API_KEY || '').trim();
     const secrets = new Set(apiKey ? [apiKey] : []);
-    console.error(`[dexmond-cloudcut-gate] ERROR: ${redactText(err.message || String(err), secrets)}`);
+    console.error(sanitizeConsoleText(`[dexmond-cloudcut-gate] ERROR: ${redactText(err.message || String(err), secrets)}`));
     process.exit(2);
   });
 }
