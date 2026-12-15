@@ -1,16 +1,16 @@
 name: 'Dexmond CloudCut IaC Gate'
-description: 'Deterministic Terraform HCL & Kubernetes YAML attack-path minimum-cut remediation gate with independent BFS proof and SARIF 2.1.0 output.'
+description: 'Deterministic multi-cloud Terraform (.tf/.tf.json) & Kubernetes YAML security rules, PR regression baseline diff, attack-path minimum-cut remediation gate with independent BFS proof, and SARIF 2.1.0 output.'
 author: 'Dexmond Technologies Ltd'
 branding:
   icon: 'shield'
   color: 'purple'
 inputs:
   scan_dir:
-    description: 'Workspace-relative directory to scan recursively for .tf and Kubernetes .yaml/.yml files (refuses symlinks)'
+    description: 'Workspace-relative directory to scan recursively for .tf, .tf.json, and Kubernetes .yaml/.yml files (refuses symlinks)'
     required: false
     default: '.'
   api_key:
-    description: 'Optional Dexmond Shield Org API key (dx_live_...) to invoke hosted E-04 atlas-remediate with FIPS-204 ML-DSA-65 receipts. Leave blank for offline local Branch-and-Bound solver.'
+    description: 'Optional Dexmond Shield Org API key (dx_live_...) to invoke hosted /v1/cloudcut/terraform/scan (with E-04 fallback) and FIPS-204 ML-DSA-65 receipts. Leave blank for offline local engine + Branch-and-Bound solver.'
     required: false
     default: ''
   api_url:
@@ -21,12 +21,32 @@ inputs:
     description: 'Fail workflow when active attack paths to crown jewels > 0 (true|false, default: true)'
     required: false
     default: 'true'
+  fail_on_findings:
+    description: 'Fail workflow when structured multi-cloud findings meet or exceed severity_threshold (true|false, default: false for backwards compatibility)'
+    required: false
+    default: 'false'
+  severity_threshold:
+    description: 'Minimum finding severity that triggers failure when fail_on_findings is true (critical|high|medium|low, default: high)'
+    required: false
+    default: 'high'
+  baseline_file:
+    description: 'Optional workspace-relative path to a prior CloudCut JSON report/findings baseline for PR regression diffing'
+    required: false
+    default: ''
+  fail_on_new_only:
+    description: 'When baseline_file is provided and fail_on_findings is true, block only on newly introduced findings not present in baseline (true|false, default: false)'
+    required: false
+    default: 'false'
   sarif_output:
     description: 'Workspace-relative output path for SARIF 2.1.0 report (upload with github/codeql-action/upload-sarif@v3)'
     required: false
     default: 'dexmond-cloudcut.sarif'
+  report_output:
+    description: 'Workspace-relative output path for full JSON findings, regression diff, and attack-path report'
+    required: false
+    default: 'dexmond-cloudcut-report.json'
   sign_receipt:
-    description: 'Request FIPS-204 ML-DSA-65 + Ed25519 pre-flight receipt when calling hosted E-04 API (true|false)'
+    description: 'Request FIPS-204 ML-DSA-65 + Ed25519 pre-flight receipt when calling hosted API (true|false)'
     required: false
     default: 'true'
 outputs:
@@ -42,6 +62,21 @@ outputs:
   sarif_file:
     description: 'Workspace path to generated SARIF 2.1.0 report'
     value: ${{ steps.cloudcut.outputs.sarif_file }}
+  findings_count:
+    description: 'Total number of structured multi-cloud security findings detected'
+    value: ${{ steps.cloudcut.outputs.findings_count }}
+  new_findings_count:
+    description: 'Number of newly introduced findings relative to baseline_file (or total findings when no baseline_file is set)'
+    value: ${{ steps.cloudcut.outputs.new_findings_count }}
+  critical_count:
+    description: 'Number of critical-severity structured findings'
+    value: ${{ steps.cloudcut.outputs.critical_count }}
+  high_count:
+    description: 'Number of high-severity structured findings'
+    value: ${{ steps.cloudcut.outputs.high_count }}
+  report_file:
+    description: 'Workspace path to generated JSON report'
+    value: ${{ steps.cloudcut.outputs.report_file }}
 runs:
   using: 'composite'
   steps:
@@ -52,6 +87,11 @@ runs:
         CLOUDCUT_API_KEY: ${{ inputs.api_key }}
         CLOUDCUT_API_URL: ${{ inputs.api_url }}
         CLOUDCUT_FAIL_ON_PATHS: ${{ inputs.fail_on_paths }}
+        CLOUDCUT_FAIL_ON_FINDINGS: ${{ inputs.fail_on_findings }}
+        CLOUDCUT_SEVERITY_THRESHOLD: ${{ inputs.severity_threshold }}
+        CLOUDCUT_BASELINE_FILE: ${{ inputs.baseline_file }}
+        CLOUDCUT_FAIL_ON_NEW_ONLY: ${{ inputs.fail_on_new_only }}
         CLOUDCUT_SARIF_OUTPUT: ${{ inputs.sarif_output }}
+        CLOUDCUT_REPORT_OUTPUT: ${{ inputs.report_output }}
         CLOUDCUT_SIGN_RECEIPT: ${{ inputs.sign_receipt }}
       run: node "${{ github.action_path }}/run.mjs"
