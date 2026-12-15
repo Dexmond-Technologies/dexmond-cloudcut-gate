@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { solveLocalCloudCut, buildSarif } from './run.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { solveLocalCloudCut, buildSarif, validateApiUrl, safeWriteFileSync } from './run.mjs';
 
 test('cloudcut-gate finds exact min-cut over exposed AWS Terraform + K8s RBAC and proves 0 post-fix paths via BFS', () => {
   const terraform_hcl = `
@@ -71,4 +74,24 @@ test('cloudcut-gate refuses YAML anchors/aliases (Billion Laughs protection)', (
     () => solveLocalCloudCut({ kubernetes_yaml: 'apiVersion: v1\nkind: Pod\nmetadata:\n  name: &a evil\n  other: *a' }),
     /YAML anchors/
   );
+});
+
+test('cloudcut-gate enforces HTTPS api_url and refuses symlink SARIF clobber', () => {
+  assert.equal(validateApiUrl('https://api.dexmond.com/'), 'https://api.dexmond.com');
+  assert.equal(validateApiUrl('http://127.0.0.1:8787'), 'http://127.0.0.1:8787');
+  assert.throws(() => validateApiUrl('http://evil.example.com'), /Refusing non-HTTPS/);
+  assert.throws(() => validateApiUrl('https://user:pass@api.dexmond.com'), /embedded credentials/);
+  assert.throws(() => validateApiUrl('https://api.dexmond.com?x=1'), /query string/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dx-cloudcut-sec-'));
+  try {
+    const target = path.join(tmpDir, 'victim.txt');
+    const sym = path.join(tmpDir, 'out.sarif');
+    fs.writeFileSync(target, 'keep-intact', 'utf8');
+    fs.symlinkSync(target, sym);
+    assert.throws(() => safeWriteFileSync(sym, '{}', tmpDir), /Refusing to overwrite symlink/);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'keep-intact');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

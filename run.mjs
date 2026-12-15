@@ -10,10 +10,55 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
+const ACTION_VERSION = '1.0.1';
+const USER_AGENT = `dexmond-cloudcut-gate/${ACTION_VERSION}`;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const MAX_IAC_BYTES = 256 * 1024;
 const MAX_FILES = 100;
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.terraform', 'vendor', 'dist', 'build', '.venv', 'venv']);
+
+export function validateApiUrl(rawUrl) {
+  const cleaned = String(rawUrl || 'https://api.dexmond.com').trim().replace(/\/+$/, '');
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error(`Invalid api_url: "${cleaned}"`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Refusing api_url containing embedded credentials.');
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error('Refusing api_url containing query string or fragment.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(host))) {
+    throw new Error(`Refusing non-HTTPS api_url "${cleaned}" (only https:// or loopback http:// is allowed).`);
+  }
+  return cleaned;
+}
+
+export function safeWriteFileSync(absPath, content, workspaceRoot) {
+  const realRoot = fs.realpathSync(workspaceRoot);
+  const parentDir = path.dirname(absPath);
+  const realParent = fs.realpathSync(parentDir);
+  const relParent = path.relative(realRoot, realParent);
+  if (relParent.startsWith('..') || path.isAbsolute(relParent)) {
+    throw new Error(`Output directory escapes workspace root via symlink: ${absPath}`);
+  }
+  let st = null;
+  try {
+    st = fs.lstatSync(absPath);
+  } catch {
+    st = null;
+  }
+  if (st && st.isSymbolicLink()) {
+    throw new Error(`Refusing to overwrite symlink output path: ${absPath}`);
+  }
+  fs.writeFileSync(absPath, content, 'utf8');
+}
 
 function resolveWorkspacePath(relPath, workspaceRoot) {
   const abs = path.resolve(workspaceRoot, relPath || '.');
@@ -425,17 +470,22 @@ export function buildSarif(report, scanDir) {
     $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
     version: '2.1.0',
     runs: [{
-      tool: { driver: { name: 'dexmond-cloudcut-gate', version: '1.0.0', informationUri: 'https://dexmond.com/cloudcut.html', rules } },
+      tool: { driver: { name: 'dexmond-cloudcut-gate', version: ACTION_VERSION, informationUri: 'https://dexmond.com/cloudcut.html', rules } },
       results,
     }],
   };
 }
 
 async function runHosted({ terraform_hcl, kubernetes_yaml }, apiUrl, apiKey, signReceipt) {
-  const url = `${apiUrl.replace(/\/+$/, '')}/v1/execute`;
+  const safeBase = validateApiUrl(apiUrl);
+  const url = `${safeBase}/v1/execute`;
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-API-Key': apiKey },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-API-Key': apiKey,
+      'User-Agent': USER_AGENT,
+    },
     body: JSON.stringify({
       service: 'E-04',
       sign_receipt: signReceipt,
@@ -444,6 +494,7 @@ async function runHosted({ terraform_hcl, kubernetes_yaml }, apiUrl, apiKey, sig
         ...(kubernetes_yaml ? { kubernetes_yaml } : {}),
       },
     }),
+    signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(30_000) : undefined,
   });
   const data = await res.json().catch(() => null);
   if (!res.ok || !data) {
@@ -464,7 +515,7 @@ function writeStepSummary(report, scannedFiles) {
   if (!p) return;
   const fixes = report.remediation_plan?.fixes || [];
   const rows = fixes.length
-    ? fixes.map((f) => `| \`${f.relation}\` | ${f.control.replace(/\|/g, '\\|')} | ${f.attack_paths_broken} | ${f.remediation_cost} |`).join('\n')
+    ? fixes.map((f) => `| \`${String(f.relation || '').replace(/[\r\n|`]/g, ' ')}\` | ${String(f.control || '').replace(/[\r\n]/g, ' ').replace(/\|/g, '\\|')} | ${f.attack_paths_broken} | ${f.remediation_cost} |`).join('\n')
     : '| `CLEAN` | 0 active attack paths to crown jewels | 0 | 0 |';
   const md = [
     `## Dexmond CloudCut IaC Gate (\`${report.mode}\`)`,
@@ -490,7 +541,17 @@ async function main() {
   const signReceipt = (process.env.CLOUDCUT_SIGN_RECEIPT || 'true').trim().toLowerCase() !== 'false';
 
   const absScanDir = resolveWorkspacePath(scanDir, workspaceRoot);
-  const collected = collectIacFiles(absScanDir, workspaceRoot);
+  const scanSt = fs.lstatSync(absScanDir);
+  if (scanSt.isSymbolicLink() || !scanSt.isDirectory()) {
+    throw new Error(`Refusing symlink or non-directory scan_dir: ${scanDir}`);
+  }
+  const realRoot = fs.realpathSync(workspaceRoot);
+  const realScanDir = fs.realpathSync(absScanDir);
+  const relScan = path.relative(realRoot, realScanDir);
+  if (relScan.startsWith('..') || path.isAbsolute(relScan)) {
+    throw new Error(`scan_dir escapes workspace root via symlink: ${scanDir}`);
+  }
+  const collected = collectIacFiles(realScanDir, realRoot);
 
   let report;
   if (!collected.terraform_hcl.trim() && !collected.kubernetes_yaml.trim()) {
@@ -508,7 +569,7 @@ async function main() {
 
   const sarif = buildSarif(report, scanDir);
   const absSarif = resolveWorkspacePath(sarifRel, workspaceRoot);
-  fs.writeFileSync(absSarif, JSON.stringify(sarif, null, 2), 'utf8');
+  safeWriteFileSync(absSarif, JSON.stringify(sarif, null, 2), workspaceRoot);
 
   const pathCount = report.attack_paths?.total_found ?? 0;
   const fixCount = report.remediation_plan?.fix_count ?? 0;
@@ -533,7 +594,8 @@ async function main() {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isEntrypoint) {
   main().catch((err) => {
     console.error(`[dexmond-cloudcut-gate] ERROR: ${err.message}`);
     process.exit(2);
