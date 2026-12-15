@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { solveLocalCloudCut, buildSarif, validateApiUrl, safeWriteFileSync } from './run.mjs';
+import { solveLocalCloudCut, buildSarif, validateApiUrl, safeWriteFileSync, scrubSecrets } from './run.mjs';
 
 test('cloudcut-gate finds exact min-cut over exposed AWS Terraform + K8s RBAC and proves 0 post-fix paths via BFS', () => {
   const terraform_hcl = `
@@ -91,6 +91,10 @@ test('cloudcut-gate enforces HTTPS api_url and refuses symlink SARIF clobber', (
     fs.symlinkSync(target, sym);
     assert.throws(() => safeWriteFileSync(sym, '{}', tmpDir), /Refusing to overwrite symlink/);
     assert.equal(fs.readFileSync(target, 'utf8'), 'keep-intact');
+    const nested = path.join(tmpDir, 'reports', 'cloudcut', 'out.sarif');
+    safeWriteFileSync(nested, '{"ok":true}', tmpDir);
+    assert.equal(fs.readFileSync(nested, 'utf8'), '{"ok":true}');
+    assert.equal(scrubSecrets('HTTP 500 dx_live_testsecret123456', ['dx_live_testsecret123456']), 'HTTP 500 [REDACTED]');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
